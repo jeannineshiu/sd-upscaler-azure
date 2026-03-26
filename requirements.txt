@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+diffusers>=0.21.0
+transformers
+accelerate
+torch
+Pillow
+python-multipart
