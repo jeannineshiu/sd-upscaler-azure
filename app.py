@@ -1,14 +1,14 @@
-from contextlib import asynccontextmanager
 import asyncio
 import io
 import logging
 import os
+from contextlib import asynccontextmanager
 
+import torch
 from diffusers import StableDiffusionUpscalePipeline
-from fastapi import FastAPI, File, UploadFile, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from PIL import Image
-import torch
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
