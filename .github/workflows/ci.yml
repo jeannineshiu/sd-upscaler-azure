@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install ruff
+        run: pip install ruff
+
+      - name: Run ruff
+        run: ruff check .
+
+  docker-build:
+    name: Docker Build (linux/amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  smoke-test:
+    name: API Smoke Test
+    runs-on: ubuntu-latest
+    needs: docker-build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (local)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: sd-upscaler:ci
+
+      - name: Start container
+        run: |
+          docker run -d \
+            --name sd-upscaler-ci \
+            -p 8000:8000 \
+            -e HF_TOKEN=dummy \
+            sd-upscaler:ci
+          # Wait for container to be up (health check polls /health)
+          timeout 30 bash -c 'until curl -sf http://localhost:8000/health; do sleep 2; done' || true
+
+      - name: Check /health responds
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8000/health)
+          echo "HTTP status: $STATUS"
+          # 200 = healthy; 503 means model still loading but server is up — both are acceptable in CI
+          [[ "$STATUS" == "200" || "$STATUS" == "503" ]]
+
+      - name: Stop container
+        if: always()
+        run: docker rm -f sd-upscaler-ci || true

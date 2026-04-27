@@ -1,100 +1,144 @@
 # Stable Diffusion X4 Upscaler — Azure Deployment
 
-A production-ready REST API that upscales low-resolution images using the [Stable Diffusion X4 Upscaler](https://huggingface.co/stabilityai/stable-diffusion-x4-upscaler) model from Hugging Face, deployed on Azure Container Instances.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CI](https://github.com/jeannineshiu/sd-upscaler-azure/actions/workflows/ci.yml/badge.svg)](https://github.com/jeannineshiu/sd-upscaler-azure/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![Docker](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)](https://hub.docker.com/)
+[![Azure](https://img.shields.io/badge/Azure-Container%20Instances-0078D4?logo=microsoftazure&logoColor=white)](https://azure.microsoft.com/en-us/products/container-instances)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-This project demonstrates end-to-end integration of Hugging Face's `diffusers` library with Azure cloud infrastructure, containerized with Docker and served via FastAPI.
+A production-ready REST API that upscales low-resolution images **4×** using the [Stable Diffusion X4 Upscaler](https://huggingface.co/stabilityai/stable-diffusion-x4-upscaler) model, deployed on Azure Container Instances.
+
+**Input:** 128×128 image + optional text prompt → **Output:** 512×512 PNG
+
+---
+
+## Quickstart
+
+```bash
+git clone https://github.com/jeannineshiu/sd-upscaler-azure && cd sd-upscaler-azure
+docker build -t sd-upscaler .
+docker run -p 8000:8000 -e HF_TOKEN=<your_token> -v ~/.cache/huggingface:/root/.cache/huggingface sd-upscaler
+curl http://localhost:8000/health                                       # → {"status":"ok"}
+curl -X POST http://localhost:8000/upscale -F "file=@photo.jpg" --output result.png
+```
+
+> Get your Hugging Face token at <https://huggingface.co/settings/tokens>.
+> First run downloads ~5 GB of model weights; subsequent runs use the mounted cache.
 
 ---
 
 ## Architecture
 
 ```
-Client (curl / Python)
-        │
-        │ HTTP POST /upscale
-        ▼
-Azure Container Instances (ACI)
-        │
-        │ FastAPI + Uvicorn
-        ▼
-StableDiffusionUpscalePipeline (diffusers)
-        │
-        │ model weights fetched from
-        ▼
-Hugging Face Hub
-(stabilityai/stable-diffusion-x4-upscaler)
+┌──────────────────────┐
+│   Client             │  curl / Python / any HTTP client
+│   POST /upscale      │
+└──────────┬───────────┘
+           │ multipart: image + prompt
+           ▼
+┌──────────────────────────────────────────────────────┐
+│  Azure Container Instances (ACI)                     │
+│  4 vCPU · 16 GB RAM · Public IP :8000               │
+│                                                      │
+│  ┌────────────────────────────────────────────────┐  │
+│  │  Docker Container  (python:3.10-slim)          │  │
+│  │                                                │  │
+│  │  FastAPI + Uvicorn                             │  │
+│  │    ├── GET  /health  ──► {"status":"ok"}       │  │
+│  │    └── POST /upscale                           │  │
+│  │            ├── validate MIME + size (≤10 MB)   │  │
+│  │            ├── resize → 128×128                │  │
+│  │            ├── asyncio.Semaphore(1)             │  │
+│  │            └── run_in_executor (non-blocking)  │  │
+│  │                    │                           │  │
+│  │  StableDiffusionUpscalePipeline                │  │
+│  │  (diffusers · torch.float32 · CPU)             │  │
+│  │                    │                           │  │
+│  │            ◄── 512×512 PNG                     │  │
+│  └────────────────────────────────────────────────┘  │
+└──────────────────────┬───────────────────────────────┘
+                       │ weights fetched on cold start (~5 GB)
+                       ▼
+           ┌───────────────────────┐
+           │   Hugging Face Hub    │
+           │   sd-x4-upscaler      │
+           └───────────────────────┘
 ```
 
-**Stack:**
-- **Model:** `stabilityai/stable-diffusion-x4-upscaler` via Hugging Face `diffusers`
-- **API framework:** FastAPI + Uvicorn
-- **Containerization:** Docker
-- **Registry:** Azure Container Registry (ACR)
-- **Deployment:** Azure Container Instances (ACI)
+**Stack**
+
+| Layer | Technology |
+|-------|-----------|
+| Model | `stabilityai/stable-diffusion-x4-upscaler` (Hugging Face `diffusers`) |
+| API | FastAPI + Uvicorn |
+| Container | Docker (`python:3.10-slim`) |
+| Registry | Azure Container Registry (ACR) |
+| Hosting | Azure Container Instances (ACI) |
+
+> See [docs/architecture.md](docs/architecture.md) for a deeper component breakdown and the GPU upgrade path.
 
 ---
 
-## Project Structure
+## API Reference
 
-```
-sd-upscaler-azure/
-├── app.py              # FastAPI application
-├── requirements.txt    # Python dependencies
-├── Dockerfile          # Container definition
-└── README.md
-```
+Interactive docs are available at **`http://<your-ip>:8000/docs`** (Swagger UI) once the server is running.
 
----
+### Endpoints
 
-## Local Development
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/health` | Liveness check — returns `{"status":"ok"}` |
+| `POST` | `/upscale` | Upscale an image 4× |
 
-### Prerequisites
+### `POST /upscale`
 
-- Docker Desktop
-- Python 3.10+
-- A Hugging Face account and access token ([get one here](https://huggingface.co/settings/tokens))
+**Request** — `multipart/form-data`
 
-### 1. Clone the repository
+| Field | Type | Required | Constraints | Default |
+|-------|------|----------|-------------|---------|
+| `file` | image file | Yes | JPEG / PNG / WebP, ≤ 10 MB | — |
+| `prompt` | string | No | Text guidance for upscaling style | `"high quality, detailed"` |
 
-```bash
-git clone https://github.com/jeannineshiu/sd-upscaler-azure
-cd sd-upscaler-azure
-```
+**Response** — `image/png` (512×512)
 
-### 2. Build the Docker image
+**Error codes**
 
-```bash
-docker build -t sd-upscaler .
-```
+All errors return JSON: `{"detail": "<message>"}`
 
-### 3. Run locally
+| Code | Meaning | Example detail |
+|------|---------|----------------|
+| `400` | Invalid or corrupt image, or prompt too long | `"Invalid image file"` / `"Prompt too long (max 500 chars)"` |
+| `413` | File exceeds 10 MB | `"File too large (max 10MB)"` |
+| `415` | Unsupported MIME type | `"Unsupported media type"` |
 
-```bash
-docker run -p 8000:8000 \
-  -e HF_TOKEN=your_hf_token_here \
-  -v ~/.cache/huggingface:/root/.cache/huggingface \
-  sd-upscaler
-```
-
-The `-v` flag mounts your local Hugging Face cache into the container, so the model is only downloaded once.
-
-### 4. Verify the server is running
+### curl
 
 ```bash
-curl http://localhost:8000/health
-# Expected: {"status": "ok"}
+curl -X POST http://<your-ip>:8000/upscale \
+  -F "file=@input.jpg" \
+  -F "prompt=high quality, sharp, detailed" \
+  --output upscaled.png
 ```
 
-### 5. Test the upscale endpoint
+### Python
 
-```bash
-curl -X POST http://localhost:8000/upscale \
-  -F "file=@your_image.jpg" \
-  -F "prompt=high quality, detailed" \
-  --output result.png
+```python
+import requests
+
+def upscale(image_path: str, prompt: str = "high quality, detailed") -> bytes:
+    with open(image_path, "rb") as f:
+        r = requests.post(
+            "http://<your-ip>:8000/upscale",
+            files={"file": f},
+            data={"prompt": prompt},
+        )
+    r.raise_for_status()
+    return r.content
+
+with open("upscaled.png", "wb") as f:
+    f.write(upscale("input.jpg"))
 ```
-
-> **Note:** On CPU, inference takes several minutes per image. This is expected behavior — see the Deployment Notes section for GPU recommendations.
 
 ---
 
@@ -102,200 +146,120 @@ curl -X POST http://localhost:8000/upscale \
 
 ### Prerequisites
 
-- [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli) installed
-- An active Azure subscription
-
-### 1. Log in to Azure
+- [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli)
+- Active Azure subscription
 
 ```bash
 az login
-```
-
-### 2. Create a resource group
-
-```bash
 az group create --name sd-upscaler-rg --location westeurope
-```
 
-### 3. Create Azure Container Registry
+# Create registry
+az acr create --resource-group sd-upscaler-rg --name sdupscalerregistry --sku Basic --admin-enabled true
 
-```bash
-az acr create \
-  --resource-group sd-upscaler-rg \
-  --name sdupscalerregistry \
-  --sku Basic \
-  --admin-enabled true
-```
-
-### 4. Build and push the image
-
-Build for Linux AMD64 (required for ACI):
-
-```bash
+# Build & push (linux/amd64 required for ACI)
 docker buildx build --platform linux/amd64 -t sd-upscaler .
 docker tag sd-upscaler sdupscalerregistry.azurecr.io/sd-upscaler:v1
-```
-
-Push to ACR:
-
-```bash
 az acr login --name sdupscalerregistry
 docker push sdupscalerregistry.azurecr.io/sd-upscaler:v1
-```
 
-### 5. Retrieve registry credentials
-
-```bash
-az acr credential show --name sdupscalerregistry
-```
-
-Note the `username` and `passwords[0].value` from the output.
-
-### 6. Register the ContainerInstance provider (first time only)
-
-```bash
+# Deploy
 az provider register --namespace Microsoft.ContainerInstance
-
-# Wait until this returns "Registered"
-az provider show --namespace Microsoft.ContainerInstance --query registrationState
-```
-
-### 7. Deploy to Azure Container Instances
-
-```bash
 az container create \
   --resource-group sd-upscaler-rg \
   --name sd-upscaler-instance \
   --image sdupscalerregistry.azurecr.io/sd-upscaler:v1 \
-  --os-type Linux \
-  --cpu 4 --memory 16 \
+  --os-type Linux --cpu 4 --memory 16 \
   --registry-login-server sdupscalerregistry.azurecr.io \
-  --registry-username <your-acr-username> \
-  --registry-password <your-acr-password> \
-  --environment-variables HF_TOKEN=<your-hf-token> \
-  --ports 8000 \
-  --protocol TCP \
-  --ip-address Public
+  --registry-username <acr-username> \
+  --registry-password <acr-password> \
+  --secure-environment-variables HF_TOKEN=<your-hf-token> \
+  --ports 8000 --ip-address Public
+
+# Get public IP
+az container show --resource-group sd-upscaler-rg --name sd-upscaler-instance \
+  --query ipAddress.ip --output tsv
 ```
 
-### 8. Get the public IP
+### Clean Up
 
 ```bash
-az container show \
-  --resource-group sd-upscaler-rg \
-  --name sd-upscaler-instance \
-  --query ipAddress.ip \
-  --output tsv
-```
-
-### 9. Verify deployment
-
-```bash
-curl http://20.67.2.144:8000/health
-# Expected: {"status": "ok"}
-```
-
----
-
-## API Usage
-
-### Endpoints
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/health` | Health check |
-| POST | `/upscale` | Upscale an image 4x |
-
-### POST `/upscale`
-
-**Parameters:**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `file` | image file | Yes | Input image (JPG or PNG) |
-| `prompt` | string | No | Text prompt to guide upscaling (default: `"high quality, detailed"`) |
-
-**Returns:** PNG image (4x upscaled)
-
----
-
-### curl example
-
-```bash
-curl -X POST http://<your-public-ip>:8000/upscale \
-  -F "file=@input.jpg" \
-  -F "prompt=high quality, detailed, sharp" \
-  --output upscaled.png
-```
-
-### Python client example
-
-```python
-import requests
-
-API_URL = "http://<your-public-ip>:8000"
-
-def upscale_image(image_path: str, prompt: str = "high quality, detailed") -> bytes:
-    with open(image_path, "rb") as f:
-        response = requests.post(
-            f"{API_URL}/upscale",
-            files={"file": f},
-            data={"prompt": prompt}
-        )
-    response.raise_for_status()
-    return response.content
-
-# Save the result
-result = upscale_image("input.jpg", prompt="high quality, sharp, detailed")
-with open("upscaled.png", "wb") as f:
-    f.write(result)
-
-print("Saved to upscaled.png")
+az container delete --resource-group sd-upscaler-rg --name sd-upscaler-instance --yes
+az group delete --name sd-upscaler-rg --yes   # removes ACR too
 ```
 
 ---
 
 ## Cost Estimate
 
-| Resource | SKU | Estimated cost |
-|----------|-----|----------------|
-| Azure Container Registry | Basic | ~$0.17/day |
-| Azure Container Instances | 4 vCPU, 16GB RAM | ~$0.18/hour |
-| **Total (1 hour test)** | | **~$0.35** |
+| Resource | SKU | Rate | 1-hour test |
+|----------|-----|------|-------------|
+| Azure Container Registry | Basic | ~$0.17 / day | ~$0.01 |
+| Azure Container Instances | 4 vCPU · 16 GB RAM | ~$0.18 / hour | ~$0.18 |
+| **Total** | | | **~$0.19** |
 
-Costs are approximate and vary by region. Always clean up resources after testing.
+> Prices are approximate (West Europe, 2024) and vary by region. Always delete resources when done.
+
+**GPU upgrade economics** — switching to `Standard_NC6` (1× T4 GPU):
+
+| | CPU (ACI) | GPU (NC6 VM) |
+|-|-----------|--------------|
+| Inference time | ~5 min / image | ~10 sec / image |
+| Hourly cost | ~$0.18 | ~$0.90 |
+| Cost per image | ~$0.015 | ~$0.0025 |
+
+GPU pays off at roughly 4+ images per hour. See [docs/architecture.md](docs/architecture.md) for migration steps.
 
 ---
 
-## Clean Up
+## Project Structure
 
-Delete the container instance when done to stop billing:
-
-```bash
-# Delete the container instance
-az container delete \
-  --resource-group sd-upscaler-rg \
-  --name sd-upscaler-instance \
-  --yes
-
-# Optionally delete the entire resource group (removes ACR as well)
-az group delete --name sd-upscaler-rg --yes
+```
+sd-upscaler-azure/
+├── app.py                       # FastAPI application (62 lines)
+├── requirements.txt             # Python dependencies
+├── Dockerfile                   # Container definition
+├── .env.example                 # Environment variable template
+├── LICENSE                      # MIT License
+├── CONTRIBUTING.md              # Contribution guide
+├── .pre-commit-config.yaml      # ruff lint/format on commit
+├── .github/
+│   ├── ISSUE_TEMPLATE/
+│   │   ├── bug_report.md
+│   │   └── feature_request.md
+│   └── workflows/
+│       ├── ci.yml               # Lint + Docker build + smoke test
+│       └── docker-publish.yml   # Publish image on version tags
+└── docs/
+    └── architecture.md          # Detailed component breakdown
 ```
 
 ---
 
-## Deployment Notes
+## Troubleshooting
 
-This demo runs on CPU for accessibility and cost efficiency. For production use:
+| Symptom | Likely cause | Fix |
+|---------|-------------|-----|
+| Container exits on startup | Invalid or missing `HF_TOKEN` | Check token at <https://huggingface.co/settings/tokens> |
+| `/health` returns 200 but `/upscale` hangs | Previous request still running (semaphore held) | Wait for the in-progress request to finish; on CPU this takes ~5 min |
+| `413 Request Entity Too Large` | Image > 10 MB | Resize or compress before uploading |
+| `415 Unsupported Media Type` | Wrong file format | Use JPEG, PNG, or WebP |
+| `OOMKilled` / container crashes mid-inference | Insufficient memory | Ensure ACI has ≥ 16 GB RAM; only one request runs at a time |
+| Slow first startup (~10 min) | Model weights (~5 GB) downloading | Mount local HF cache with `-v ~/.cache/huggingface:/root/.cache/huggingface` |
 
-- Replace the ACI CPU instance with a GPU-enabled Azure VM (NC-series, e.g. `Standard_NC6`)
-- Switch `torch_dtype` to `torch.float16` and move the pipeline to `"cuda"`
-- Expected inference time improvement: from ~5 minutes (CPU) to ~10 seconds (GPU)
+## Contributing
 
----
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for the local setup, commit style, and PR workflow.
+
+- Bug? → [open a bug report](.github/ISSUE_TEMPLATE/bug_report.md)
+- Idea? → [open a feature request](.github/ISSUE_TEMPLATE/feature_request.md)
+
+## License
+
+[MIT](LICENSE) © jeannineshiu
 
 ## Related
 
-- [Hugging Face Notebook: Super Resolution with Stable Diffusion X4 Upscaler](https://github.com/huggingface/notebooks/pull/622) — the original notebook this project is based on
+- [docs/architecture.md](docs/architecture.md) — detailed architecture + GPU upgrade path
 - [stabilityai/stable-diffusion-x4-upscaler](https://huggingface.co/stabilityai/stable-diffusion-x4-upscaler) — model card
-- [Hugging Face diffusers](https://github.com/huggingface/diffusers) — library used for inference
+- [Hugging Face diffusers](https://github.com/huggingface/diffusers) — inference library
+- [Original Hugging Face notebook](https://github.com/huggingface/notebooks/pull/622) — inspiration for this project
